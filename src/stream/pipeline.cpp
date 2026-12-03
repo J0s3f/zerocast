@@ -3,6 +3,7 @@
  */
 
 #include "pipeline.h"
+#include "gopro.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -78,6 +79,9 @@ std::vector<UsbCamera> list_usb_cameras()
             continue;  // UVC cameras also expose a metadata node (index 1)
         found.push_back({"/dev/video" + std::to_string(n), read_line(base + "/name")});
     }
+    // A GoPro is not a UVC device but is offered the same way: "gopro:<ip>" in place of /dev/videoN.
+    for (const UsbCamera& g : list_gopro_cameras())
+        found.push_back(g);
     return found;
 }
 
@@ -115,7 +119,109 @@ int format_rank(const std::string& f)
     return 4;
 }
 
+// Decoding the GoPro's H.264 with the Pi's hardware decoder (h264_v4l2m2m) or in software.
+// ZEROCAST_GOPRO_DECODER=hw|sw overrides the default.
+bool gopro_hw_decode()
+{
+    const char* env = std::getenv("ZEROCAST_GOPRO_DECODER");
+    if (env && *env)
+        return std::string(env) == "hw";
+    return true;  // measured on the CardputerZero: 720p25 transcode 33 % CPU against 140 % in software
+}
+
+// zerocast-recode (tools/recode): decodes and re-encodes with the Pi's two hardware codecs, handing the pictures
+// from one to the other without a copy. Installed next to zerocast; ZEROCAST_RECODE names another file, and
+// "off" turns it off (ffmpeg then does the conversion). "" if there is none.
+std::string recode_binary()
+{
+    const char* env = std::getenv("ZEROCAST_RECODE");
+    // The helper drives the SoC's codec nodes (bcm2835-codec): without them ffmpeg has to do the work.
+    if (!(env && *env) && (access("/dev/video10", R_OK | W_OK) != 0 || access("/dev/video11", R_OK | W_OK) != 0))
+        return "";
+    if (env && *env) {
+        const std::string e = env;
+        if (e == "off")
+            return "";
+        return access(e.c_str(), X_OK) == 0 ? e : "";
+    }
+    std::vector<std::string> dirs;
+    if (const char* path = std::getenv("PATH")) {
+        std::string p = path;
+        size_t pos = 0;
+        while (pos <= p.size()) {
+            const size_t colon = p.find(':', pos);
+            const std::string d = p.substr(pos, colon == std::string::npos ? std::string::npos : colon - pos);
+            if (!d.empty() && d[0] == '/')
+                dirs.push_back(d);
+            if (colon == std::string::npos)
+                break;
+            pos = colon + 1;
+        }
+    }
+    dirs.push_back("/usr/bin");
+    dirs.push_back("/usr/local/bin");
+    for (const std::string& d : dirs) {
+        const std::string f = d + "/zerocast-recode";
+        if (access(f.c_str(), X_OK) == 0)
+            return f;
+    }
+    return "";
+}
+
 }  // namespace
+
+// What zerocast-recode can do with a picture of size sw x sh to make the output size: nothing (same size) or have
+// the ISP scale it, which keeps the whole picture, so only to the same aspect ratio (within 1 %). The hardware
+// takes up to 1080p in and out and wants even sizes. Letterboxing (another aspect ratio) is left to ffmpeg.
+static bool recode_geometry_ok(int sw, int sh, const VideoSettings& v)
+{
+    if (sw < 160 || sh < 120 || sw > 1920 || sh > 1080 || v.width > 1920 || v.height > 1080 || ((sw | sh | v.width | v.height) & 1))
+        return false;
+    if (sw == v.width && sh == v.height)
+        return true;
+    const long long a = static_cast<long long>(sw) * v.height, b = static_cast<long long>(sh) * v.width;
+    return std::llabs(a - b) * 100 <= b;
+}
+
+// The size the GoPro sends for the webcam "res" code that goes with a capture size.
+static bool gopro_stream_size(const VideoSettings& video, const Sources& sources, int& w, int& h)
+{
+    if (!sources.usb_size.empty() && sources.usb_size != "auto") {
+        if (std::sscanf(sources.usb_size.c_str(), "%dx%d", &w, &h) != 2)
+            return false;
+    } else {
+        w = video.width;
+        h = video.height;
+    }
+    switch (gopro_res_code(h)) {
+    case 12: w = 1920; h = 1080; return true;
+    case 7: w = 1280; h = 720; return true;
+    default: return false;  // 480p: not a size the helper has been checked with
+    }
+}
+
+bool gopro_recode(const VideoSettings& video, const Sources& sources)
+{
+    // The image processor flips (180); a quarter turn makes a portrait picture that has to be letterboxed: ffmpeg.
+    if (!is_gopro_device(sources.usb_device) || gopro_passthrough(video, sources) || !gopro_hw_decode() ||
+        normalize_rotation(sources.usb_rotation) % 180 != 0 || recode_binary().empty())
+        return false;
+    int w = 0, h = 0;
+    return gopro_stream_size(video, sources, w, h) && recode_geometry_ok(w, h, video);
+}
+
+bool webcam_recode(const VideoSettings& video, const Sources& sources)
+{
+    const std::string& f = sources.usb_format;
+    // MJPEG is decoded by the hardware; uncompressed formats go through the ISP, which converts the colours.
+    if (is_gopro_device(sources.usb_device) ||
+        (f != "mjpeg" && f != "yuyv422" && f != "uyvy422" && f != "nv12" && f != "yuv420p") ||
+        normalize_rotation(sources.usb_rotation) % 180 != 0 ||
+        sources.usb_fps <= 0 || recode_binary().empty())
+        return false;
+    int w = 0, h = 0;
+    return std::sscanf(sources.usb_size.c_str(), "%dx%d", &w, &h) == 2 && recode_geometry_ok(w, h, video);
+}
 
 std::vector<CaptureMode> parse_v4l2_modes(const std::string& text)
 {
@@ -193,6 +299,8 @@ std::vector<CaptureMode> parse_v4l2_modes(const std::string& text)
 
 std::vector<CaptureMode> probe_usb_modes(const std::string& device)
 {
+    if (is_gopro_device(device))
+        return gopro_modes();
     std::string out;
     char buf[1024];
     if (FILE* p = ::popen(("v4l2-ctl -d " + shell_quote(device) + " --list-formats-ext 2>/dev/null").c_str(), "r")) {
@@ -498,24 +606,106 @@ std::string producer(const Config& cfg, const AudioPlan& audio, const PipelinePa
         std::string filter = "scale=" + std::to_string(v.width) + ":" + std::to_string(v.height) +
                              ":force_original_aspect_ratio=decrease,pad=" + std::to_string(v.width) + ":" +
                              std::to_string(v.height) + ":(ow-iw)/2:(oh-ih)/2,format=yuv420p";
-        if (s.usb_rotate_180)
-            filter = "hflip,vflip," + filter;
-        cmd << "ffmpeg -nostdin -hide_banner -loglevel error -f v4l2";
-        if (!s.usb_format.empty() && s.usb_format != "auto")
-            cmd << " -input_format " << shell_quote(s.usb_format);
-        // The camera is asked for the mode chosen at start (usb_size/usb_fps); when that is unresolved it
-        // gets the output size and rate and ffmpeg negotiates the nearest one.
-        const std::string capture_size =
-            (s.usb_size.empty() || s.usb_size == "auto") ? std::to_string(v.width) + "x" + std::to_string(v.height) : s.usb_size;
-        cmd << " -framerate " << (s.usb_fps > 0 ? s.usb_fps : v.fps) << " -video_size " << capture_size << " -i "
-            << shell_quote(s.usb_device);
+        switch (normalize_rotation(s.usb_rotation)) {
+        case 90: filter = "transpose=1," + filter; break;   // clockwise; the portrait picture is letterboxed
+        case 180: filter = "hflip,vflip," + filter; break;
+        case 270: filter = "transpose=2," + filter; break;
+        default: break;
+        }
+        const bool gopro = is_gopro_device(s.usb_device);
+        if (gopro_recode(v, s) || webcam_recode(v, s)) {
+            // zerocast-recode: hardware decoder -> (hardware ISP: scale / flip) -> hardware encoder, the pictures
+            // passed on by dma-buf without a copy. ffmpeg then adds the audio and tidies the timestamps.
+            int sw = 0, sh = 0, in_fps = v.fps;
+            if (gopro) {
+                gopro_stream_size(v, s, sw, sh);
+            } else {
+                std::sscanf(s.usb_size.c_str(), "%dx%d", &sw, &sh);
+                in_fps = s.usb_fps;
+                // The camera's JPEG frames as they are; the helper needs no ffmpeg decoding or filters.
+                const bool jpeg = s.usb_format == "mjpeg";
+                cmd << "ffmpeg -nostdin -hide_banner -loglevel error -f v4l2 -input_format " << s.usb_format
+                    << " -framerate " << in_fps << " -video_size " << s.usb_size << " -i " << shell_quote(s.usb_device)
+                    << " -c:v copy -f " << (jpeg ? "mjpeg" : "rawvideo -pix_fmt " + s.usb_format) << " - 2>>"
+                    << shell_quote(paths.log_file) << " | ";
+            }
+            cmd << shell_quote(recode_binary()) << " --codec "
+                << (gopro ? "h264" : s.usb_format == "mjpeg" ? "mjpeg" : "raw");
+            if (!gopro && s.usb_format != "mjpeg")
+                cmd << " --pix " << s.usb_format;
+            cmd << " --size " << sw << "x" << sh;
+            if (sw != v.width || sh != v.height)
+                cmd << " --out-size " << v.width << "x" << v.height;
+            if (normalize_rotation(s.usb_rotation) == 180)
+                cmd << " --rotate180";
+            cmd << " --fps " << v.fps;
+            if (in_fps > v.fps)
+                cmd << " --in-fps " << in_fps;  // a faster camera: the surplus pictures are dropped evenly
+            cmd << " --bitrate " << v.bitrate_kbps << " --gop " << v.fps * 2;
+            if (gopro)
+                cmd << " --udp " << kGoProUdpPort;
+            cmd << " 2>>" << shell_quote(paths.log_file)
+                << " | ffmpeg -nostdin -hide_banner -loglevel error -probesize 500000 -analyzeduration 500000 -f mpegts -i -";
+            if (audio.any)
+                cmd << " -thread_queue_size 512 -f pulse -i " << shell_quote(audio.device);
+            cmd << " -map 0:v";
+            if (audio.any)
+                cmd << " -map 1:a -c:a aac -b:a " << v.audio_bitrate_kbps << "k";
+            cmd << " -c:v copy -bsf:v dump_extra -f mpegts -";
+        } else {
+        cmd << "ffmpeg -nostdin -hide_banner -loglevel error";
+        if (gopro) {
+            // Live H.264 in MPEG-TS over UDP from the camera (started by the script around this command).
+            // Little probing and no buffering: the stream is already running when ffmpeg opens it.
+            cmd << " -fflags nobuffer -flags low_delay -probesize 500000 -analyzeduration 500000";
+            if (!gopro_passthrough(v, s) && gopro_hw_decode())
+                cmd << " -c:v h264_v4l2m2m -num_capture_buffers 8";  // default 20: CMA is only 64 MB and shared
+            cmd << " -f mpegts -i " << shell_quote("udp://@:" + std::to_string(kGoProUdpPort) + "?overrun_nonfatal=1&fifo_size=1000000");
+        } else {
+            cmd << " -f v4l2";
+            if (!s.usb_format.empty() && s.usb_format != "auto")
+                cmd << " -input_format " << shell_quote(s.usb_format);
+            // The camera is asked for the mode chosen at start (usb_size/usb_fps); when that is unresolved it
+            // gets the output size and rate and ffmpeg negotiates the nearest one.
+            const std::string capture_size = (s.usb_size.empty() || s.usb_size == "auto")
+                                                 ? std::to_string(v.width) + "x" + std::to_string(v.height)
+                                                 : s.usb_size;
+            cmd << " -framerate " << (s.usb_fps > 0 ? s.usb_fps : v.fps) << " -video_size " << capture_size << " -i "
+                << shell_quote(s.usb_device);
+        }
         if (audio.any)
             cmd << " -thread_queue_size 512 -f pulse -i " << shell_quote(audio.device);
         cmd << " -map 0:v";
         if (audio.any)
             cmd << " -map 1:a -c:a aac -b:a " << v.audio_bitrate_kbps << "k";
-        cmd << " -vf " << shell_quote(filter) << " -fps_mode cfr -r " << v.fps
-            << " -c:v h264_v4l2m2m -b:v " << v.bitrate_kbps << "k -g " << v.fps * 2 << " -f mpegts -";
+        if (gopro && gopro_passthrough(v, s)) {
+            // The camera already sends H.264 with a keyframe every half second: forward it untouched. The
+            // parameter sets are repeated on every keyframe so the next stage can start on any of them.
+            cmd << " -c:v copy -bsf:v dump_extra -f mpegts -";
+        } else {
+            cmd << " -vf " << shell_quote(filter) << " -fps_mode cfr -r " << v.fps
+                << " -c:v h264_v4l2m2m -b:v " << v.bitrate_kbps << "k -g " << v.fps * 2 << " -f mpegts -";
+        }
+        }
+    } else if (const int turn = normalize_rotation(s.camera_rotation); turn == 90 || turn == 270) {
+        // A quarter turn makes a portrait picture, which has to be letterboxed into the frame: the camera's raw
+        // pictures go to ffmpeg for that (software turn and pad) and its hardware encoder. The libav path of
+        // rpicam-vid cannot do this, and the camera's own flip only knows 0 and 180.
+        const std::string filter = std::string(turn == 90 ? "transpose=1" : "transpose=2") + ",scale=" +
+                                   std::to_string(v.width) + ":" + std::to_string(v.height) +
+                                   ":force_original_aspect_ratio=decrease,pad=" + std::to_string(v.width) + ":" +
+                                   std::to_string(v.height) + ":(ow-iw)/2:(oh-ih)/2,format=yuv420p";
+        cmd << "rpicam-vid -t 0 -n --width " << v.width << " --height " << v.height << " --framerate " << v.fps
+            << " --codec yuv420 -o - 2>>" << shell_quote(paths.log_file)
+            << " | ffmpeg -nostdin -hide_banner -loglevel error -f rawvideo -pix_fmt yuv420p -video_size " << v.width
+            << "x" << v.height << " -use_wallclock_as_timestamps 1 -i -";
+        if (audio.any)
+            cmd << " -thread_queue_size 512 -f pulse -i " << shell_quote(audio.device);
+        cmd << " -map 0:v";
+        if (audio.any)
+            cmd << " -map 1:a -c:a aac -b:a " << v.audio_bitrate_kbps << "k";
+        cmd << " -vf " << shell_quote(filter) << " -fps_mode cfr -r " << v.fps << " -c:v h264_v4l2m2m -b:v "
+            << v.bitrate_kbps << "k -g " << v.fps * 2 << " -f mpegts -";
     } else {
         // Camera: the libav path runs the same hardware H.264 encoder (/dev/video11) but muxes
         // MPEG-TS with the camera's real sensor timestamps. Raw --codec h264 has none, and faking
@@ -526,7 +716,7 @@ std::string producer(const Config& cfg, const AudioPlan& audio, const PipelinePa
             << " --framerate " << v.fps << " --codec libav --libav-format mpegts"
             << " --libav-video-codec h264_v4l2m2m --intra " << v.fps * 2
             << " --bitrate " << v.bitrate_kbps * 1000;
-        if (s.camera_rotate_180)
+        if (normalize_rotation(s.camera_rotation) == 180)
             cmd << " --hflip --vflip";  // the CardputerZero camera is mounted upside down
         if (audio.any)
             cmd << " --libav-audio --audio-codec aac --audio-source pulse --audio-device "
@@ -534,6 +724,18 @@ std::string producer(const Config& cfg, const AudioPlan& audio, const PipelinePa
         cmd << " -o -";
     }
     cmd << " 2>>" << shell_quote(paths.log_file);
+    if (s.video == VideoSource::Usb && is_gopro_device(s.usb_device)) {
+        // The camera is switched into webcam mode just before ffmpeg reads its stream, and out of it again
+        // when the pipeline ends for any reason (including the supervisor being signalled), so a stream
+        // left running in the background cleans up after itself.
+        int height = v.height;
+        int w = 0, h = 0;
+        if (std::sscanf(s.usb_size.c_str(), "%dx%d", &w, &h) == 2 && h > 0)
+            height = h;
+        const std::string ip = gopro_ip(s.usb_device);
+        return "( trap " + shell_quote(gopro_stop_script(ip)) + " EXIT; trap 'exit 0' INT TERM HUP; " +
+               gopro_start_script(ip, gopro_res_code(height)) + "; " + cmd.str() + " )";
+    }
     return cmd.str();
 }
 
@@ -571,13 +773,19 @@ Pipeline build_pipeline(const Config& cfg, const PipelinePaths& paths)
     const AudioPlan audio = plan_audio(cfg.sources);
     p.audio_setup = audio.setup;
     const std::string prod = producer(cfg, audio, paths);
+    // A forwarded GoPro stream starts in the middle of a group of pictures: the parameter sets only arrive
+    // with the next keyframe (up to half a second later), so the next stage has to look a little longer.
+    const bool forwarded = cfg.sources.video == VideoSource::Usb && is_gopro_device(cfg.sources.usb_device) &&
+                           (gopro_passthrough(cfg.video, cfg.sources) || gopro_recode(cfg.video, cfg.sources));
+    const bool recoded = webcam_recode(cfg.video, cfg.sources);
 
     auto build = [&](bool masked) {
         std::ostringstream cmd;
         // Short probing: the default 5 s / 5 MB delayed the first frame by ~9 s.
         cmd << prod << " | ffmpeg -nostdin -hide_banner -loglevel warning -y"
             << " -progress " << shell_quote(paths.progress_file) << " -nostats"
-            << " -probesize 200000 -analyzeduration 500000 -fflags +genpts -f mpegts -i -";
+            << (forwarded || recoded ? " -probesize 2000000 -analyzeduration 2000000" : " -probesize 200000 -analyzeduration 500000")
+            << " -fflags +genpts -f mpegts -i -";
         // No audio selected: Twitch and YouTube still expect an audio track, so add silence.
         // (A generated silent input is not real time, so it cannot stall the video.)
         if (!audio.any)

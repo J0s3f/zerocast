@@ -1,5 +1,6 @@
 // Plain-assert tests for the streaming core (no LVGL, no hardware).
 // Build: g++ -std=c++17 -Isrc/stream tests/stream_test.cpp src/stream/stream_config.cpp src/stream/pipeline.cpp -o stream_test
+#include "gopro.h"
 #include "pipeline.h"
 #include "stream_config.h"
 
@@ -31,6 +32,7 @@ static stream::Config with_twitch()
 
 int main()
 {
+    setenv("ZEROCAST_RECODE", "off", 1);  // the GoPro tests below choose the ffmpeg path unless they say otherwise
     using namespace stream;
 
     // Defaults: camera + mic on, screen + system audio off, camera flipped upright,
@@ -40,7 +42,7 @@ int main()
         CHECK(c.sources.video == VideoSource::Camera);
         CHECK(c.sources.mic);
         CHECK(!c.sources.system_audio);
-        CHECK(c.sources.camera_rotate_180);
+        CHECK(c.sources.camera_rotation == 180);
         CHECK(c.sources.screen == ScreenTarget::Lcd);
         CHECK(!c.sources.lcd_native);
         CHECK(!c.background_stream);  // background streaming is opt-in
@@ -101,7 +103,7 @@ int main()
     // Camera flip can be turned off.
     {
         Config c = with_twitch();
-        c.sources.camera_rotate_180 = false;
+        c.sources.camera_rotation = 0;
         CHECK(!contains(build_pipeline(c).shell, "--hflip"));
     }
 
@@ -181,14 +183,234 @@ int main()
         CHECK(!contains(p.shell, "rpicam-vid"));
         CHECK(!contains(p.shell, "hflip"));  // USB cameras are not flipped by default
         CHECK(contains(p.shell, "-map 0:v -map 0:a -c copy"));
-        c.sources.usb_rotate_180 = true;
+        c.sources.usb_rotation = 180;
         CHECK(contains(build_pipeline(c).shell, "hflip,vflip,scale="));
         c.sources.usb_format = "auto";  // unresolved auto: let ffmpeg choose, no -input_format
         CHECK(!contains(build_pipeline(c).shell, "-input_format"));
         Config r = parse_config(serialize_config(c));
         CHECK(r.sources.video == VideoSource::Usb);
         CHECK(r.sources.usb_device == "/dev/video2");
-        CHECK(r.sources.usb_rotate_180);
+        CHECK(r.sources.usb_rotation == 180);
+
+        // Quarter turns: ffmpeg's transpose, the portrait picture letterboxed into the frame.
+        c.sources.usb_rotation = 90;
+        CHECK(contains(build_pipeline(c).shell, "transpose=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720"));
+        c.sources.usb_rotation = 270;
+        CHECK(contains(build_pipeline(c).shell, "transpose=2,scale=1280:720"));
+        CHECK(parse_config(serialize_config(c)).sources.usb_rotation == 270);
+        c.sources.usb_rotation = 0;
+        CHECK(!contains(build_pipeline(c).shell, "transpose"));
+        CHECK(normalize_rotation(-90) == 270 && normalize_rotation(360) == 0 && normalize_rotation(100) == 90 &&
+              normalize_rotation(135) == 180 && normalize_rotation(450) == 90);
+        // Config files written before the angles: "yes" meant 180 degrees.
+        CHECK(parse_config("[sources]\nusb_rotate_180 = yes\n").sources.usb_rotation == 180);
+        CHECK(parse_config("[sources]\ncamera_rotate_180 = no\n").sources.camera_rotation == 0);
+        CHECK(parse_config("[sources]\ncamera_rotation = 90\nusb_rotation = 7\n").sources.camera_rotation == 90);
+        CHECK(parse_config("[sources]\nusb_rotation = 7\n").sources.usb_rotation == 0);
+        // Built-in camera: upside down by default, external ones upright.
+        CHECK(default_config().sources.camera_rotation == 180 && default_config().sources.usb_rotation == 0);
+    }
+
+    // The built-in camera at a quarter turn: raw pictures through ffmpeg (turn + letterbox + hardware encode).
+    {
+        Config c = with_twitch();
+        c.sources.video = VideoSource::Camera;
+        c.sources.camera_rotation = 90;
+        Pipeline p = build_pipeline(c);
+        CHECK(p.ok());
+        CHECK(contains(p.shell, "rpicam-vid -t 0 -n --width 1280 --height 720 --framerate 25 --codec yuv420 -o - 2>>"));
+        CHECK(contains(p.shell, "-f rawvideo -pix_fmt yuv420p -video_size 1280x720 -use_wallclock_as_timestamps 1 -i -"));
+        CHECK(contains(p.shell, "transpose=1,scale=1280:720"));
+        CHECK(contains(p.shell, "-fps_mode cfr -r 25 -c:v h264_v4l2m2m"));
+        CHECK(!contains(p.shell, "--libav"));
+        c.sources.camera_rotation = 180;
+        CHECK(contains(build_pipeline(c).shell, "--hflip --vflip"));
+        c.sources.camera_rotation = 0;
+        CHECK(!contains(build_pipeline(c).shell, "--hflip"));
+        CHECK(contains(build_pipeline(c).shell, "--codec libav"));
+    }
+
+    // GoPro over USB: offered like a webcam ("gopro:<ip>"), read as MPEG-TS over UDP, switched into
+    // webcam mode around the pipeline and out of it again on exit; same filter and settings as a webcam.
+    {
+        CHECK(is_gopro_device("gopro:172.21.123.51"));
+        CHECK(!is_gopro_device("/dev/video2"));
+        CHECK(!is_gopro_device("gopro:"));
+        CHECK(!is_gopro_device("gopro:1.2.3"));
+        CHECK(!is_gopro_device("gopro:172.21.123.51;reboot"));  // goes into shell commands: no extras
+        CHECK(!is_gopro_device("gopro:172.21.123.51' ; id #"));
+        CHECK(!is_gopro_device("gopro:172.21.123.256"));
+        CHECK(gopro_ip("gopro:172.21.123.51") == "172.21.123.51");
+        CHECK(gopro_ip("/dev/video2").empty());
+        CHECK(gopro_camera_ip_for_host("172.21.123.55") == "172.21.123.51");
+        CHECK(gopro_camera_ip_for_host("172.27.100.2") == "172.27.100.51");
+        CHECK(gopro_camera_ip_for_host("192.168.1.20").empty());   // a normal LAN
+        CHECK(gopro_camera_ip_for_host("172.16.0.2").empty());     // a private net, not the GoPro's shape
+        CHECK(gopro_camera_ip_for_host("172.21.123.5x").empty());  // junk
+        CHECK(gopro_res_code(1080) == 12 && gopro_res_code(720) == 7 && gopro_res_code(480) == 4);
+
+        // The mode chooser picks the smallest picture covering the output: 720p for a 720p stream.
+        const std::vector<CaptureMode> gm = gopro_modes();
+        CHECK(probe_usb_modes("gopro:172.21.123.51").size() == gm.size());
+        CaptureChoice gc = choose_capture_mode(gm, 1280, 720, 25);
+        CHECK(gc.found && gc.width == 1280 && gc.height == 720 && gc.format == "h264");
+        CHECK(choose_capture_mode(gm, 1920, 1080, 30).height == 1080);
+
+        Config c = with_twitch();
+        c.sources.video = VideoSource::Usb;
+        c.sources.usb_device = "gopro:172.21.123.51";
+        c.sources.usb_format = "h264";
+        c.sources.usb_size = "1280x720";
+        c.sources.usb_fps = 30;
+        Pipeline p = build_pipeline(c);
+        CHECK(p.ok());
+        CHECK(contains(p.shell, "-f mpegts -i 'udp://@:8554?"));
+        CHECK(!contains(p.shell, "-f v4l2"));
+        CHECK(!contains(p.shell, "-input_format"));  // not a V4L2 device: no capture options
+        CHECK(!contains(p.shell, "-video_size"));
+        CHECK(contains(p.shell, "http://172.21.123.51:8080/gopro/webcam/start?res=7&fov=4&port=8554"));
+        CHECK(contains(p.shell, "/gopro/camera/control/wired_usb?p=1"));
+        CHECK(contains(p.shell, "trap 'curl -s -m 4 -o /dev/null '\\''http://172.21.123.51:8080/gopro/webcam/stop"));
+        CHECK(contains(p.shell, "force_original_aspect_ratio=decrease,pad=1280:720"));  // the webcam filter
+        CHECK(contains(p.shell, "-c:v h264_v4l2m2m"));  // output side: hardware encode
+        CHECK(!contains(p.shell, "libx264"));
+        CHECK(contains(p.shell, "-f pulse -i '@DEFAULT_SOURCE@'"));  // microphone, like any webcam
+        CHECK(contains(p.shell, "-fps_mode cfr -r 25"));
+        CHECK(!contains(p.shell_masked, "SECRET"));
+        CHECK(!gopro_passthrough(c.video, c.sources));  // default 2500 kbps: the camera's ~8 Mbit/s is too much
+        CHECK(contains(p.shell, "-c:v h264_v4l2m2m -num_capture_buffers 8 -f mpegts -i 'udp://"));  // hardware decode, then the same encode
+        CHECK(!contains(p.shell, "-c:v copy"));
+
+        // With zerocast-recode installed the conversion skips ffmpeg's decoder and encoder: the camera's UDP
+        // stream goes into the helper, which does hardware decode -> hardware encode without a copy.
+        {
+            CHECK(!gopro_recode(c.video, c.sources));  // (the tests run with the helper switched off)
+            setenv("ZEROCAST_RECODE", "/bin/sh", 1);   // any executable file stands in for it
+            CHECK(gopro_recode(c.video, c.sources));
+            Pipeline rp = build_pipeline(c);
+            CHECK(rp.ok());
+            CHECK(contains(rp.shell, "'/bin/sh' --codec h264 --size 1280x720 --fps 25 --bitrate 2500 --gop 50 --udp 8554 2>>"));
+            CHECK(contains(rp.shell, "| ffmpeg -nostdin -hide_banner -loglevel error -probesize 500000 -analyzeduration 500000 -f mpegts -i -"));
+            CHECK(contains(rp.shell, "-f pulse -i '@DEFAULT_SOURCE@'"));
+            CHECK(contains(rp.shell, "-map 0:v -map 1:a -c:a aac"));
+            CHECK(contains(rp.shell, "-c:v copy -bsf:v dump_extra -f mpegts -"));
+            CHECK(!contains(rp.shell, "udp://"));  // ffmpeg does not read the camera
+            CHECK(!contains(rp.shell, "-vf"));
+            CHECK(contains(rp.shell, "webcam/start?res=7&fov=4"));  // the camera is still switched on and off
+            CHECK(contains(rp.shell, "webcam/stop"));
+            CHECK(contains(rp.shell, "-probesize 2000000 -analyzeduration 2000000"));  // next stage: SPS only at a keyframe
+            Config f = c;
+            f.sources.usb_rotation = 180;  // the image processor flips
+            CHECK(gopro_recode(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "--size 1280x720 --rotate180 --fps 25"));
+            f = c;
+            f.video.width = 854;
+            f.video.height = 480;  // the camera sends 720p: the image processor scales it (same aspect ratio)
+            CHECK(gopro_recode(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "--size 1280x720 --out-size 854x480 --fps 25"));
+            f.video.width = 640;
+            f.video.height = 480;  // another aspect ratio needs the letterbox: ffmpeg
+            CHECK(!gopro_recode(f.video, f.sources));
+            f = c;
+            f.sources.usb_size = "1920x1080";  // 1080p from the camera down to the 720p output
+            CHECK(gopro_recode(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "--size 1920x1080 --out-size 1280x720"));
+            f = c;
+            f.video.bitrate_kbps = 6000;  // forwarded as it is, not converted
+            CHECK(!gopro_recode(f.video, f.sources));
+            setenv("ZEROCAST_RECODE", "/nonexistent/zerocast-recode", 1);
+            CHECK(!gopro_recode(c.video, c.sources));
+            setenv("ZEROCAST_RECODE", "off", 1);
+            CHECK(!gopro_recode(c.video, c.sources));
+            CHECK(contains(build_pipeline(c).shell, "h264_v4l2m2m -num_capture_buffers 8"));  // ffmpeg does it
+        }
+
+        // A UVC webcam asked for MJPEG (the engine has resolved format, size and rate): the same helper, fed with
+        // the camera's JPEG frames.
+        {
+            Config w = with_twitch();
+            w.sources.video = VideoSource::Usb;
+            w.sources.usb_device = "/dev/video0";
+            w.sources.usb_format = "mjpeg";
+            w.sources.usb_size = "1280x720";
+            w.sources.usb_fps = 25;
+            CHECK(!webcam_recode(w.video, w.sources));  // helper switched off
+            setenv("ZEROCAST_RECODE", "/bin/sh", 1);
+            CHECK(webcam_recode(w.video, w.sources));
+            const std::string sh = build_pipeline(w).shell;
+            CHECK(contains(sh, "ffmpeg -nostdin -hide_banner -loglevel error -f v4l2 -input_format mjpeg -framerate 25 -video_size 1280x720 -i '/dev/video0' -c:v copy -f mjpeg - 2>>"));
+            CHECK(contains(sh, "'/bin/sh' --codec mjpeg --size 1280x720 --fps 25 --bitrate 2500 --gop 50 2>>"));
+            CHECK(!contains(sh, "--udp"));
+            CHECK(!contains(sh, "--out-size"));
+            CHECK(!contains(sh, "-vf"));
+            CHECK(contains(sh, "-probesize 2000000 -analyzeduration 2000000"));
+            Config f = w;
+            f.sources.usb_size = "1920x1080";
+            CHECK(contains(build_pipeline(f).shell, "--size 1920x1080 --out-size 1280x720"));
+            f = w;
+            f.sources.usb_size = "640x480";  // 4:3 into 16:9: letterbox, ffmpeg
+            CHECK(!webcam_recode(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "force_original_aspect_ratio=decrease,pad=1280:720"));
+            f = w;
+            f.sources.usb_format = "yuyv422";  // raw: through the ISP, which converts the colours
+            CHECK(webcam_recode(f.video, f.sources));
+            {
+                const std::string raw = build_pipeline(f).shell;
+                CHECK(contains(raw, "-input_format yuyv422 -framerate 25 -video_size 1280x720 -i '/dev/video0' -c:v copy -f rawvideo -pix_fmt yuyv422 - 2>>"));
+                CHECK(contains(raw, "'/bin/sh' --codec raw --pix yuyv422 --size 1280x720 --fps 25"));
+            }
+            f.sources.usb_format = "auto";
+            CHECK(!webcam_recode(f.video, f.sources));
+            f = w;
+            f.sources.usb_fps = 30;  // a faster camera: the helper drops the surplus
+            CHECK(webcam_recode(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "-framerate 30 -video_size 1280x720"));
+            CHECK(contains(build_pipeline(f).shell, "--size 1280x720 --fps 25 --in-fps 30 --bitrate 2500"));
+            f.sources.usb_fps = 15;  // a slower one: the helper repeats pictures to keep the output rate
+            CHECK(webcam_recode(f.video, f.sources));
+            CHECK(!contains(build_pipeline(f).shell, "--in-fps"));
+            f = w;
+            f.sources.usb_rotation = 180;
+            CHECK(contains(build_pipeline(f).shell, "--size 1280x720 --rotate180 --fps 25"));
+            setenv("ZEROCAST_RECODE", "off", 1);
+        }
+
+        // Top bitrate at 720p or 480p and no flip: the camera's H.264 goes on untouched.
+        {
+            Config f = c;
+            f.video.bitrate_kbps = 6000;
+            CHECK(gopro_passthrough(f.video, f.sources));
+            Pipeline fp = build_pipeline(f);
+            CHECK(fp.ok());
+            CHECK(contains(fp.shell, "-c:v copy -bsf:v dump_extra -f mpegts -"));
+            CHECK(!contains(fp.shell, "-vf"));
+            CHECK(!contains(fp.shell, "h264_v4l2m2m"));  // neither decoder nor encoder
+            CHECK(contains(fp.shell, "-f mpegts -i 'udp://@:8554?"));
+            CHECK(contains(fp.shell, "webcam/start?res=7&fov=4"));
+            CHECK(contains(fp.shell, "-f pulse -i '@DEFAULT_SOURCE@'"));  // microphone still added as AAC
+            CHECK(contains(fp.shell, "-c:a aac"));
+            f.video.width = 854;
+            f.video.height = 480;
+            f.sources.usb_size = "854x480";
+            CHECK(gopro_passthrough(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "webcam/start?res=4&fov=4"));
+            f.video.width = 640;
+            f.video.height = 360;  // not a size the camera sends
+            CHECK(!gopro_passthrough(f.video, f.sources));
+            f.video.width = 1280;
+            f.video.height = 720;
+            f.sources.usb_rotation = 180;  // flipping needs the picture decoded
+            CHECK(!gopro_passthrough(f.video, f.sources));
+            CHECK(contains(build_pipeline(f).shell, "hflip,vflip,scale="));
+        }
+        c.sources.usb_size = "1920x1080";
+        CHECK(contains(build_pipeline(c).shell, "webcam/start?res=12&fov=4"));
+        c.sources.usb_rotation = 180;  // the same "flip" setting as a webcam
+        CHECK(contains(build_pipeline(c).shell, "hflip,vflip,scale="));
+        // A webcam pipeline is unchanged: no GoPro calls anywhere.
+        c.sources.usb_device = "/dev/video2";
+        CHECK(!contains(build_pipeline(c).shell, "gopro"));
+        CHECK(!contains(build_pipeline(c).shell, "trap"));
     }
 
     // Different cameras: parse what v4l2-ctl lists and pick a sensible mode for each.
@@ -342,7 +564,7 @@ int main()
         c.sources.video = VideoSource::Screen;
         c.sources.screen = ScreenTarget::Hdmi;
         c.sources.system_audio = true;
-        c.sources.camera_rotate_180 = false;
+        c.sources.camera_rotation = 0;
         c.video.bitrate_kbps = 3500;
         c.background_stream = true;
         Config r = parse_config(serialize_config(c));
@@ -351,7 +573,7 @@ int main()
         CHECK(r.sources.screen == ScreenTarget::Hdmi);
         CHECK(r.sources.system_audio);
         CHECK(r.sources.mic);
-        CHECK(!r.sources.camera_rotate_180);
+        CHECK(r.sources.camera_rotation == 0);
         CHECK(r.video.bitrate_kbps == 3500);
         CHECK(r.destinations[0].key == "live_123_SECRET");
         CHECK(r.destinations[0].enabled);

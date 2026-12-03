@@ -20,6 +20,7 @@ static bool contains(const std::string& h, const std::string& n) { return h.find
 
 static std::string b64(const std::string& in)
 {
+    setenv("ZEROCAST_RECODE", "off", 1);
     static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     int val = 0, bits = -6;

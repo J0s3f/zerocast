@@ -6,7 +6,7 @@
 
 cmake_minimum_required(VERSION 3.31)
 
-project(zerocast VERSION 0.1.0 LANGUAGES C CXX)
+project(zerocast VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -648,6 +648,13 @@ target_link_libraries(${PROJECT_NAME}
         ${PROJECT_NAME}_view
         ${PROJECT_NAME}_viewmodel
 )
+
+# zerocast-recode: moves a camera's H.264/MJPEG through the SoC's hardware decoder and encoder (V4L2 mem2mem)
+# without copies. Plain Linux headers and libc only, no further libraries. Linux builds only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(zerocast-recode tools/recode/recode.cpp)
+    target_compile_features(zerocast-recode PRIVATE cxx_std_17)
+endif()
 
 # Package deb
 include(cmake/cm0-package.cmake)

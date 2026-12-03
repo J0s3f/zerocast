@@ -23,21 +23,29 @@ struct Destination {
     bool enabled = false;
 };
 
+// 0, 90, 180 or 270 degrees clockwise: any other value is rounded to the nearest of these.
+inline int normalize_rotation(int degrees)
+{
+    const int d = ((degrees % 360) + 360) % 360;
+    return ((d + 45) / 90 % 4) * 90;
+}
+
 struct Sources {
     VideoSource video = VideoSource::Camera;  // default: camera
     bool mic = true;                          // default: microphone on
     bool system_audio = false;                // optional
     std::string mic_device = "@DEFAULT_SOURCE@";
     std::string system_device = "@DEFAULT_MONITOR@";
-    // The CardputerZero camera is mounted upside down; flip it to an upright picture.
-    bool camera_rotate_180 = true;
+    // Picture rotation in degrees clockwise: 0, 90, 180 or 270. The CardputerZero camera is mounted upside down,
+    // so it defaults to 180; external cameras to 0.
+    int camera_rotation = 180;
     // USB webcam: "auto" picks the first UVC capture node; the format is negotiated ("auto" prefers
     // MJPEG, which is what lets a USB 2.0 camera reach 720p30). USB cameras are mounted upright.
     std::string usb_device = "auto";
     std::string usb_format = "auto";  // mjpeg, yuyv422, nv12, yuv420p, uyvy422 or auto
     std::string usb_size = "auto";    // capture size "WxH", or auto (chosen from what the camera offers)
     int usb_fps = 0;                  // capture frame rate, 0 = auto
-    bool usb_rotate_180 = false;
+    int usb_rotation = 0;
     ScreenTarget screen = ScreenTarget::Lcd;
     // LCD capture: framebuffer of the built-in display. "auto" finds it by driver name.
     std::string lcd_device = "auto";

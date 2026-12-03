@@ -46,6 +46,11 @@ int to_int(const std::string& v, int fallback, int lo, int hi)
     return static_cast<int>(std::min<long>(hi, std::max<long>(lo, n)));
 }
 
+int to_rotation(const std::string& v, int fallback)
+{
+    return normalize_rotation(to_int(v, fallback, 0, 359));
+}
+
 Destination preset(const char* name, DestinationKind kind)
 {
     Destination d;
@@ -149,12 +154,14 @@ Config parse_config(const std::string& text)
             else if (k == "usb_format" && !v.empty()) cfg.sources.usb_format = v;
             else if (k == "usb_size" && !v.empty()) cfg.sources.usb_size = v;
             else if (k == "usb_fps") cfg.sources.usb_fps = to_int(v, 0, 0, 120);
-            else if (k == "usb_rotate_180") cfg.sources.usb_rotate_180 = to_bool(v, cfg.sources.usb_rotate_180);
+            else if (k == "usb_rotation") cfg.sources.usb_rotation = to_rotation(v, cfg.sources.usb_rotation);
+            else if (k == "usb_rotate_180") cfg.sources.usb_rotation = to_bool(v, cfg.sources.usb_rotation == 180) ? 180 : 0;  // older files
             else if (k == "mic") cfg.sources.mic = to_bool(v, cfg.sources.mic);
             else if (k == "system_audio") cfg.sources.system_audio = to_bool(v, cfg.sources.system_audio);
             else if (k == "mic_device" && !v.empty()) cfg.sources.mic_device = v;
             else if (k == "system_device" && !v.empty()) cfg.sources.system_device = v;
-            else if (k == "camera_rotate_180") cfg.sources.camera_rotate_180 = to_bool(v, cfg.sources.camera_rotate_180);
+            else if (k == "camera_rotation") cfg.sources.camera_rotation = to_rotation(v, cfg.sources.camera_rotation);
+            else if (k == "camera_rotate_180") cfg.sources.camera_rotation = to_bool(v, cfg.sources.camera_rotation == 180) ? 180 : 0;  // older files
             else if (k == "screen") cfg.sources.screen = (v == "hdmi") ? ScreenTarget::Hdmi : ScreenTarget::Lcd;
             else if (k == "lcd_device" && !v.empty()) cfg.sources.lcd_device = v;
             else if (k == "lcd_native") cfg.sources.lcd_native = to_bool(v, cfg.sources.lcd_native);
@@ -195,12 +202,12 @@ std::string serialize_config(const Config& cfg)
     out << "usb_format = " << cfg.sources.usb_format << "\n";
     out << "usb_size = " << cfg.sources.usb_size << "\n";
     out << "usb_fps = " << cfg.sources.usb_fps << "\n";
-    out << "usb_rotate_180 = " << (cfg.sources.usb_rotate_180 ? "yes" : "no") << "\n";
+    out << "usb_rotation = " << normalize_rotation(cfg.sources.usb_rotation) << "\n";
     out << "mic = " << (cfg.sources.mic ? "yes" : "no") << "\n";
     out << "system_audio = " << (cfg.sources.system_audio ? "yes" : "no") << "\n";
     out << "mic_device = " << cfg.sources.mic_device << "\n";
     out << "system_device = " << cfg.sources.system_device << "\n";
-    out << "camera_rotate_180 = " << (cfg.sources.camera_rotate_180 ? "yes" : "no") << "\n";
+    out << "camera_rotation = " << normalize_rotation(cfg.sources.camera_rotation) << "\n";
     out << "screen = " << (cfg.sources.screen == ScreenTarget::Hdmi ? "hdmi" : "lcd") << "\n";
     out << "lcd_device = " << cfg.sources.lcd_device << "\n";
     out << "lcd_native = " << (cfg.sources.lcd_native ? "yes" : "no") << "\n";

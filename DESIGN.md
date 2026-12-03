@@ -67,6 +67,43 @@ Rules:
 - **Overrides:** Sources -> *Camera format* (Auto / MJPEG / Raw), which only lists what the camera supports; `usb_format`,
   `usb_size` (`WxH`) and `usb_fps` in the config file. A saved format the camera does not have is treated as Auto.
 
+### GoPro as a USB camera
+
+- **Detection:** a wired GoPro (HERO9 and newer) is not UVC but a USB network adapter (CDC-NCM, vendor 2672). It is listed as
+  `gopro:<camera ip>` among the USB cameras (sysfs plus the address of its NCM interface; the camera is `.51` of the host's
+  `172.2X.1XX.0/24`). The device string goes into shell commands, so only `gopro:` plus a plain dotted IPv4 is accepted.
+- **Control:** Open GoPro HTTP API on port 8080 (`wired_usb`, `webcam/start?res=..&fov=4&port=8554`, `webcam/stop`, `webcam/exit`),
+  called with `curl` from the pipeline's shell before the video starts and from an EXIT trap afterwards.
+- **The stream:** H.264 High in MPEG-TS over UDP, 25 fps, about 8 Mbit/s (fixed), a keyframe every 0.52 s, 1080p / 720p / 480p.
+  Its bitrate cannot be changed.
+- **Three ways to the destinations:** (1) *forward* it as it is (720p/480p, bitrate setting 6000, no flip): `-c:v copy`, about
+  5 % of a core; (2) `zerocast-recode` when it has to be converted at the camera's own size: the UDP stream is read by the
+  helper, decoded by `/dev/video10` and handed as a dma-buf to the encoder `/dev/video11`, 4 % of a core for the video;
+  ffmpeg behind it adds the audio; (3) ffmpeg with `h264_v4l2m2m` decoder and encoder when the size differs, the picture is
+  flipped or the helper is missing (`ZEROCAST_RECODE=off` forces this).
+  Measured with the microphone on at 720p25: recode about 34 %, ffmpeg conversion about 78 % of one core (of the recode figure, the ffmpeg that encodes the AAC audio is about 28 %).
+- **Webcams too:** a UVC webcam resolved to MJPEG at a known size and the output rate goes the same way
+  (`ffmpeg -c copy -f mjpeg` of the camera's JPEG frames -> zerocast-recode -> ffmpeg for audio). MJPEG has no
+  timestamps, so frames are stamped with their arrival time put on a grid of the nominal frame rate (the nearest free
+  slot): pipe jitter disappears, and a camera that slows down (auto exposure in dim light) leaves empty slots, so the
+  stream is variable-rate there, where ffmpeg's `-fps_mode cfr` would have duplicated frames. UVC frames normally
+  come without Huffman tables (legal in MJPEG, ffmpeg adds them): the helper inserts the standard ones, the
+  hardware decoder cannot decode a frame without. The grid also fills gaps: a camera that stalls leaves empty
+  slots, which the helper fills with the last picture for up to 10 s (like `-fps_mode cfr`, but without the CPU cost).
+- **Uncompressed webcams:** a camera that has no MJPEG (or is set to YUYV, UYVY, NV12, I420) goes
+  `ffmpeg -c copy -f rawvideo` -> `zerocast-recode --codec raw --pix <format>`: no decoder; the pictures are
+  copied into the ISP, which converts the colours to I420 and scales in hardware, then the encoder takes them by dma-buf.
+- **ISP:** between decoder and encoder the SoC's image processor (`/dev/video12`) scales and flips, again as dma-bufs.
+  It keeps the whole picture, so only same-aspect sizes go this way (a letterbox needs ffmpeg). 180 degrees is its
+  flip; quarter turns (portrait picture to letterbox) and other aspect ratios use ffmpeg.
+- **Rotation setting:** `camera_rotation` / `usb_rotation` in the config (0, 90, 180, 270; the old
+  `*_rotate_180` yes/no is still read). The built-in camera at 90/270 is read as raw pictures from rpicam-vid and
+  turned by ffmpeg (`transpose`), since the libav path cannot.
+- **Recode details:** the decoder reports a source change at the first keyframe and then wants its picture queue built
+  again (stop, free, request, queue, start), otherwise it never delivers a picture. The camera's PTS travel through both codecs as
+  the buffer timestamp. 12 picture buffers (1.4 MB each) are used because a camera's stream does not say how many pictures
+  are reordered; CMA is only 64 MB.
+
 ## Failures and the start watchdog
 
 - A pipeline that ends on its own is a failure; the Live page shows one short line from its log. Camera and encoder chatter

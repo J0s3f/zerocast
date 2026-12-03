@@ -2,7 +2,7 @@
   "app_name": "ZeroCast",
   "package_name": "zerocast",
   "bin_name": "zerocast",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Live-stream the CardputerZero camera, mic or screen to Twitch, YouTube and Restreamer",
   "store": {
     "summary": "Stream camera, mic or screen to Twitch, YouTube and Restreamer at once",

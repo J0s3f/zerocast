@@ -10,6 +10,19 @@ instance or any RTMP server, several at once, from the device itself.
   what it can do (format, size, frame rate) and requests the best match for the stream (MJPEG preferred, raw YUYV/NV12
   for cameras without it), so ordinary UVC webcams work without setup; the picture is letterboxed into the frame.
   "Camera format" (Auto / MJPEG / Raw) lets you force one, and only lists what the camera supports.
+  A **GoPro** (HERO9 and newer) plugged in by USB-C is listed as a USB camera too and uses the same settings; ZeroCast
+  switches it into its webcam mode (Open GoPro API) while streaming and back out afterwards. The camera sends H.264 at a
+  fixed ~8 Mbit/s and its bitrate cannot be changed, so with the top bitrate setting (6000 kbps), 720p or 480p and no
+  flip its stream is forwarded as it is (no decoding, little CPU); with any lower bitrate, another size or flipping, the
+  Pi's hardware decoder and encoder convert it to your settings. At the camera's own size this is done by the small
+  helper `zerocast-recode`, which passes each decoded picture straight to the hardware encoder (about 4 % of a core
+  for the video; with microphone and AAC audio the whole stream takes about a third of a core at 720p, against more
+  than twice that when ffmpeg does the conversion, which is the fallback for other aspect ratios and for quarter turns).
+  The same helper converts a webcam's MJPEG; the SoC's hardware image processor scales it to the output size (same
+  aspect ratio) and turns it by 180 degrees.
+- **Rotation:** Sources -> *Rotate camera* (0, 90, 180, 270 degrees clockwise; also on the setup page) applies to the
+  selected camera. The built-in camera is mounted upside down, so it defaults to 180, external cameras to 0. Quarter
+  turns make a portrait picture that is letterboxed into the frame, which takes ffmpeg's software filters.
 - **Hardware H.264:** video is encoded by the SoC's hardware encoder and only copied afterwards, so the CPU stays idle.
 - **Stream keys** are typed on the device, or entered from a phone through an optional setup page that you start on
   demand (see below). Keys are stored in the config file with mode 0600 (`/etc/zerocast-stream.conf` when ZeroCast runs
@@ -59,7 +72,7 @@ or type the key on the device instead.
 
 ## Requirements
 
-`ffmpeg`, `rpicam-apps` (the `rpicam-vid` tool) and `pulseaudio-utils` (`pactl`) are installed as dependencies. Recommended
+`ffmpeg`, `rpicam-apps` (the `rpicam-vid` tool), `pulseaudio-utils` (`pactl`) and `curl` (talks to a USB-connected GoPro) are installed as dependencies. Recommended
 and installed by default by most images: a sound server (`pipewire-pulse` or `pulseaudio`, needed for any audio),
 `v4l-utils` (lets ZeroCast read what a USB camera offers; without it ffmpeg is asked instead) and `wf-recorder`
 (HDMI/desktop capture only). The package is arm64 only.
@@ -86,8 +99,8 @@ docker run --rm -v <project dir>:/src -w /src zerocast-build cmake --workflow --
 Tests for the streaming core (no LVGL needed; they use POSIX headers, so run them on Linux, the Pi or in the container):
 
 ```sh
-g++ -std=c++17 -Isrc/stream tests/stream_test.cpp src/stream/stream_config.cpp src/stream/pipeline.cpp -o stream_test && ./stream_test
-g++ -std=c++17 -Isrc/stream tests/web_test.cpp src/stream/web_config.cpp src/stream/stream_config.cpp src/stream/pipeline.cpp -o web_test && ./web_test
+g++ -std=c++17 -Isrc/stream tests/stream_test.cpp src/stream/stream_config.cpp src/stream/pipeline.cpp src/stream/gopro.cpp -o stream_test && ./stream_test
+g++ -std=c++17 -Isrc/stream tests/web_test.cpp src/stream/web_config.cpp src/stream/stream_config.cpp src/stream/pipeline.cpp src/stream/gopro.cpp -o web_test && ./web_test
 ```
 
 ## License

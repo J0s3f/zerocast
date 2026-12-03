@@ -3,6 +3,7 @@
  */
 
 #include "web_config.h"
+#include "gopro.h"
 
 #include "pipeline.h"
 
@@ -164,6 +165,16 @@ std::string usb_options(const std::string& selected)
         out += "<option value=\"" + html_escape(c.device) + "\"" + (c.device == selected ? " selected" : "") + ">" +
                html_escape(c.name.empty() ? c.device : c.name + " (" + c.device + ")") + "</option>";
     }
+    return out;
+}
+
+std::string rotation_options(int current)
+{
+    current = normalize_rotation(current);
+    std::string out;
+    for (int deg : {0, 90, 180, 270})
+        out += "<option value=" + std::to_string(deg) + (deg == current ? " selected" : "") + ">" +
+               std::to_string(deg) + "&deg;</option>";
     return out;
 }
 
@@ -454,12 +465,16 @@ bool WebConfigServer::apply_form(const std::string& body, std::string* notice)
     next.sources.screen = get("screen") == "hdmi" ? ScreenTarget::Hdmi : ScreenTarget::Lcd;
     next.sources.mic = has("mic");
     next.sources.system_audio = has("system");
-    // One "flip" box: it applies to whichever camera is selected.
-    if (next.sources.video == VideoSource::Usb)
-        next.sources.usb_rotate_180 = has("flip");
-    else
-        next.sources.camera_rotate_180 = has("flip");
-    if (get("usb_device") == "auto" || get("usb_device").rfind("/dev/video", 0) == 0)
+    // One rotation choice: it applies to whichever camera is selected.
+    {
+        const int rot = normalize_rotation(std::atoi(get("rotation").c_str()));
+        if (next.sources.video == VideoSource::Usb)
+            next.sources.usb_rotation = rot;
+        else
+            next.sources.camera_rotation = rot;
+    }
+    if (get("usb_device") == "auto" || get("usb_device").rfind("/dev/video", 0) == 0 ||
+        is_gopro_device(get("usb_device")))
         next.sources.usb_device = get("usb_device");
     next.sources.lcd_native = has("lcd_native");
     next.background_stream = has("bg");
@@ -507,8 +522,10 @@ std::string WebConfigServer::render_page(const std::string& notice) const
       << "<label><input type=checkbox name=mic" << (config_.sources.mic ? " checked" : "") << "> Microphone</label>"
       << "<label><input type=checkbox name=system" << (config_.sources.system_audio ? " checked" : "")
       << "> System audio</label>"
-      << "<label><input type=checkbox name=flip" << ((config_.sources.video == VideoSource::Usb ? config_.sources.usb_rotate_180 : config_.sources.camera_rotate_180) ? " checked" : "")
-      << "> Flip camera 180&deg;</label>"
+      << "<label>Rotate camera <select name=rotation>"
+      << rotation_options(config_.sources.video == VideoSource::Usb ? config_.sources.usb_rotation
+                                                                    : config_.sources.camera_rotation)
+      << "</select></label>"
       << "<label><input type=checkbox name=lcd_native" << (config_.sources.lcd_native ? " checked" : "")
       << "> LCD at native 320x170</label>"
       << "<label><input type=checkbox name=bg" << (config_.background_stream ? " checked" : "")

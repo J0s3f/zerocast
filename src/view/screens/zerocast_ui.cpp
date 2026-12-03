@@ -518,12 +518,13 @@ void ZeroCastUi::change(const Item& item, int delta)
     case Kind::Mic: cfg_.sources.mic = !cfg_.sources.mic; break;
     case Kind::System: cfg_.sources.system_audio = !cfg_.sources.system_audio; break;
     case Kind::LcdNative: cfg_.sources.lcd_native = !cfg_.sources.lcd_native; break;
-    case Kind::Flip:
-        if (cfg_.sources.video == stream::VideoSource::Usb)
-            cfg_.sources.usb_rotate_180 = !cfg_.sources.usb_rotate_180;
-        else
-            cfg_.sources.camera_rotate_180 = !cfg_.sources.camera_rotate_180;
+    case Kind::Flip: {
+        // 0, 90, 180, 270 degrees clockwise, one step per press (Left/Right turn the other way).
+        int& rot = cfg_.sources.video == stream::VideoSource::Usb ? cfg_.sources.usb_rotation
+                                                                  : cfg_.sources.camera_rotation;
+        rot = stream::normalize_rotation(stream::normalize_rotation(rot) + 90 * (delta < 0 ? -1 : 1));
         break;
+    }
     case Kind::Dest:
         if (item.index >= 0 && item.index < static_cast<int>(cfg_.destinations.size())) {
             auto& d = cfg_.destinations[item.index];
@@ -784,10 +785,11 @@ ZeroCastUi::Row ZeroCastUi::describe(const Item& item) const
         break;
     case Kind::Flip: {
         const bool usb = cfg_.sources.video == stream::VideoSource::Usb;
-        const bool flipped = usb ? cfg_.sources.usb_rotate_180 : cfg_.sources.camera_rotate_180;
-        r.left = "Flip camera 180";
-        r.right = on_off(flipped);
-        r.tone = tone(flipped);
+        const int rot = stream::normalize_rotation(usb ? cfg_.sources.usb_rotation : cfg_.sources.camera_rotation);
+        // The built-in camera is mounted upside down, so 180 is its upright picture and 0 the unusual setting.
+        r.left = "Rotate camera";
+        r.right = std::to_string(rot) + " deg";
+        r.tone = tone(rot != (usb ? 0 : 180));
         break;
     }
     case Kind::Dest: {

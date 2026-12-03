@@ -35,6 +35,12 @@ install(TARGETS ${PROJECT_NAME}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+if(TARGET zerocast-recode)
+    install(TARGETS zerocast-recode
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
+
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/config/zerocast.conf"
     DESTINATION "/etc"
 )
@@ -99,7 +105,11 @@ set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 # temporary mic + system-audio mix sink. wf-recorder is only needed for the optional HDMI/desktop capture,
 # v4l-utils (v4l2-ctl) lets ZeroCast read what a USB camera offers (without it ffmpeg is asked instead).
 # pactl and ffmpeg's pulse input talk to a sound server: pipewire-pulse (Pi OS default) or pulseaudio.
-set(APP_DEBIAN_DEPENDS "libc6, libstdc++6, libgcc-s1, libfreetype6, libpng16-16t64 | libpng16-16, libjpeg62-turbo, zlib1g, ffmpeg, rpicam-apps-core | rpicam-apps-lite | rpicam-apps, pulseaudio-utils")
+# curl switches a USB-connected GoPro in and out of its webcam mode (Open GoPro HTTP API) around the stream.
+# The hardware H.264 coding needs the Raspberry Pi kernel (driver bcm2835-codec, /dev/video10-12) and VideoCore
+# firmware (raspi-firmware). They belong to the OS image, so they are deliberately not listed as dependencies;
+# without them ZeroCast falls back to ffmpeg's own path. zerocast-recode needs nothing beyond libc and libstdc++.
+set(APP_DEBIAN_DEPENDS "libc6, libstdc++6, libgcc-s1, libfreetype6, libpng16-16t64 | libpng16-16, libjpeg62-turbo, zlib1g, ffmpeg, rpicam-apps-core | rpicam-apps-lite | rpicam-apps, pulseaudio-utils, curl")
 if(FMT_INCLUDE_DIR AND FMT_LIBRARY)
     string(APPEND APP_DEBIAN_DEPENDS ", libfmt10")
 endif()
